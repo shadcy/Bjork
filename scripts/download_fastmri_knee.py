@@ -23,8 +23,13 @@ import shutil
 TRANSIENT_CURL_EXIT_CODES = {6, 7, 18, 28, 35, 52, 55, 56, 92}
 
 
-def download_with_curl(url, output_path, max_attempts=50):
-    """Downloads archive using curl with resume support (-C -) and automatic retries on network drops."""
+def download_with_curl(url, output_path, max_attempts=200):
+    """Downloads archive using curl with resume support (-C -) and Python-managed retries.
+
+    Note: We intentionally omit curl's --retry flag because curl's internal retry
+    rewinds to the original -C offset and discards bytes downloaded during that run.
+    Letting curl exit and re-invoking `curl -C -` preserves every downloaded byte.
+    """
     complete_marker = output_path + ".complete"
     if os.path.exists(complete_marker) and os.path.exists(output_path):
         print(f"Archive already completely downloaded: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
@@ -39,9 +44,7 @@ def download_with_curl(url, output_path, max_attempts=50):
         "-L",
         "--connect-timeout", "30",
         "--speed-limit", "10240",
-        "--speed-time", "60",
-        "--retry", "5",
-        "--retry-delay", "5",
+        "--speed-time", "45",
         "-o", output_path,
         url,
     ]
