@@ -14,6 +14,10 @@ import time
 import numpy as np
 import torch
 
+if hasattr(torch.backends, "cudnn"):
+    torch.backends.cudnn.enabled = False
+    torch.backends.cudnn.benchmark = False
+
 
 def check_environment():
     print("=" * 65)
@@ -162,9 +166,56 @@ def check_end_to_end():
     print(f" [PASS] Denoiser weight grad norm : {torch.norm(denoiser_grad):.4e}")
 
 
+def check_neural_ode():
+    print("\n" + "=" * 65)
+    print(" STEP 5: Testing End-to-End NeuralODEMRI Model")
+    print("=" * 65)
+    try:
+        from neural_ode import NeuralODEMRI
+    except ImportError as e:
+        print(f" [SKIP] NeuralODEMRI requires dependencies: {e}")
+        return
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    im_size = (64, 64)
+    Ireal = torch.randn((1, 1, *im_size), dtype=torch.complex64, device=device)
+    smap = torch.randn((1, 4, *im_size), dtype=torch.complex64, device=device)
+    smap = smap / torch.sqrt(torch.sum(torch.abs(smap) ** 2, dim=1, keepdim=True) + 1e-8)
+
+    model = NeuralODEMRI(
+        num_shots=4,
+        nfe=128,
+        decim=4,
+        ode_steps=2,
+        ode_method="rk4",
+        MODLtol=1e-3,
+        numpoints=4,
+        grid_size=1.5,
+        device=device,
+        denoiser_filters=16,
+        denoiser_layers=3,
+    ).to(device)
+
+    print("Running Neural ODE forward pass...")
+    out = model(Ireal, smap, is_train=True)
+    loss_dict = model.compute_loss(out, Ireal)
+    print(f" [PASS] Neural ODE forward pass loss: {loss_dict['total_loss'].item():.4f}")
+
+    print("Running Neural ODE backward pass...")
+    loss_dict["total_loss"].backward()
+
+    traj_grad = model.netSampling.coeff.grad
+    denoiser_grad = model.netG_I.in_conv.weight.grad
+
+    assert traj_grad is not None and not torch.isnan(traj_grad).any(), "NaN or None in ODE trajectory gradient"
+    assert denoiser_grad is not None and not torch.isnan(denoiser_grad).any(), "NaN or None in ODE denoiser gradient"
+    print(f" [PASS] Trajectory param grad norm: {torch.norm(traj_grad):.4e}")
+    print(f" [PASS] ODE denoiser grad norm   : {torch.norm(denoiser_grad):.4e}")
+
+
 def check_dataset():
     print("\n" + "=" * 65)
-    print(" STEP 5: Testing FastMRI Knee Dataset Module")
+    print(" STEP 6: Testing FastMRI Knee Dataset Module")
     print("=" * 65)
     from dataset import FastMRIKneeDataset, estimate_sensitivity_maps
     # Verify sensitivity map estimation math on raw multi-coil array
@@ -194,6 +245,11 @@ def main():
         check_end_to_end()
     except Exception as e:
         print(f" [FAIL] End-to-end model test failed: {e}")
+
+    try:
+        check_neural_ode()
+    except Exception as e:
+        print(f" [FAIL] Neural ODE model test failed: {e}")
 
     try:
         check_dataset()

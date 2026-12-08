@@ -25,29 +25,33 @@ if command -v module &> /dev/null; then
     module load cuda/11.8 2>/dev/null || module load cuda/12.1 2>/dev/null || module load compiler/cuda/11.8 2>/dev/null || true
 fi
 
-# 2. Activate Conda Environment
-# Change CONDA_ENV_NAME to your env name (e.g. bjork or mri)
-CONDA_ENV_NAME="bjork"
-if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+# 2. Activate Conda Environment (bjork)
+if command -v conda &> /dev/null; then
+    eval "$(conda shell.bash hook 2>/dev/null || true)"
+    conda activate bjork 2>/dev/null || conda activate "$HOME/.conda/envs/bjork" 2>/dev/null || true
+fi
+if [ -d "$HOME/.conda/envs/bjork/bin" ]; then
+    export PATH="$HOME/.conda/envs/bjork/bin:$PATH"
+elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
     source "$HOME/miniconda3/etc/profile.d/conda.sh"
-    conda activate $CONDA_ENV_NAME
+    conda activate bjork
 elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then
     source "$HOME/anaconda3/etc/profile.d/conda.sh"
-    conda activate $CONDA_ENV_NAME
-else
-    echo "Warning: Conda script not found in standard paths. Using current python."
+    conda activate bjork
 fi
+
+PYTHON_BIN="$(which python)"
 
 # 3. Print GPU Diagnostics
 echo "GPU Status:"
 nvidia-smi
 
-echo "Python executable: $(which python)"
-python -c "import torch; print(f'PyTorch: {torch.__version__}, CUDA available: {torch.cuda.is_available()}, Device: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"None\"}')"
+echo "Python executable: $PYTHON_BIN"
+"$PYTHON_BIN" -c "import torch; print(f'PyTorch: {torch.__version__}, CUDA available: {torch.cuda.is_available()}, Device: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"None\"}')"
 
 # 4. Pre-flight Verification Test
 echo "Running Pre-Flight Verification Check..."
-python verify_setup.py
+"$PYTHON_BIN" verify_setup.py
 if [ $? -ne 0 ]; then
     echo "ERROR: Pre-flight verification failed! Aborting training."
     exit 1
@@ -55,12 +59,22 @@ fi
 echo "Pre-flight verification passed successfully!"
 
 # 5. Launch Training on Knee Dataset
-# Adjust DATA_PATH to where your FastMRI Knee dataset is mounted on the cluster scratch/lustre
-DATA_PATH="${1:-/scratch/$USER/fastmri_knee/multicoil_train}"
+if [ -n "$1" ]; then
+    DATA_PATH="$1"
+elif [ -d "/scratch/$USER/fastmri_knee/multicoil_train" ]; then
+    DATA_PATH="/scratch/$USER/fastmri_knee/multicoil_train"
+else
+    DATA_PATH="./data/fastmri_knee/multicoil_train"
+fi
+VAL_PATH="${2:-${DATA_PATH/multicoil_train/multicoil_val}}"
+if [ ! -d "$VAL_PATH" ]; then
+    VAL_PATH="$DATA_PATH"
+fi
 
-echo "Launching BJORK training with data from: $DATA_PATH"
-python train.py \
+echo "Launching BJORK training with train=$DATA_PATH, val=$VAL_PATH"
+"$PYTHON_BIN" train.py \
     --data_path "$DATA_PATH" \
+    --val_path "$VAL_PATH" \
     --save_dir "./checkpoints/run_${SLURM_JOB_ID}" \
     --epochs 50 \
     --batch_size 1 \

@@ -14,7 +14,18 @@ import torch.optim as optim
 
 from dataset import get_knee_dataloader
 from models import BjorkMoDL
+from neural_ode import NeuralODEMRI
 from traj_utils import save_initial_trajectory
+
+try:
+    from skimage.metrics import structural_similarity as ssim_metric
+except ImportError:
+    ssim_metric = None
+
+# Disable cuDNN to use native PyTorch CUDA kernels (bypasses CUDNN_STATUS_NOT_INITIALIZED on cluster)
+if hasattr(torch.backends, "cudnn"):
+    torch.backends.cudnn.enabled = False
+    torch.backends.cudnn.benchmark = False
 
 
 def compute_metrics(pred, target):
@@ -38,17 +49,31 @@ def compute_metrics(pred, target):
     # PSNR
     psnr = 10 * np.log10(1.0 / (mse + 1e-12))
 
-    return {"nmse": float(nmse), "psnr": float(psnr)}
+    # SSIM
+    if ssim_metric is not None:
+        ssim = float(ssim_metric(targ_mag, pred_mag, data_range=1.0))
+    else:
+        c1, c2 = 0.01 ** 2, 0.03 ** 2
+        mu_t, mu_p = np.mean(targ_mag), np.mean(pred_mag)
+        var_t, var_p = np.var(targ_mag), np.var(pred_mag)
+        cov = np.cov(targ_mag.flatten(), pred_mag.flatten())[0, 1]
+        ssim = float(((2 * mu_t * mu_p + c1) * (2 * cov + c2)) / ((mu_t ** 2 + mu_p ** 2 + c1) * (var_t + var_p + c2)))
+
+    return {"nmse": float(nmse), "psnr": float(psnr), "ssim": float(ssim)}
 
 
 def train(args):
     os.makedirs(args.save_dir, exist_ok=True)
     device = torch.device(args.device if torch.cuda.is_available() and "cuda" in args.device else "cpu")
-    print(f"=== BJORK Training on Knee Dataset ===")
+    model_name = "Neural ODE" if args.model == "node" else "BJORK"
+    print(f"=== {model_name} Training on Knee Dataset ===")
     print(f"Device: {device}")
     print(f"Batch size: {args.batch_size}, Image size: ({args.im_size}, {args.im_size})")
-    print(f"Trajectory: {args.num_shots} shots, {args.nfe} points/shot, decim={args.decim}")
-    print(f"MoDL blocks: {args.num_blocks}, CG max iter: {args.cg_max_iter}")
+    print(f"Trajectory: {args.num_shots} shots, {args.nfe} points/shot, decim={args.decim} (mode={args.traj_mode}, freeze={args.freeze_traj})")
+    if args.model == "node":
+        print(f"Neural ODE: method={args.ode_method}, steps={args.ode_steps}")
+    else:
+        print(f"MoDL blocks: {args.num_blocks}, CG max iter: {args.cg_max_iter}")
 
     # 1. Trajectory initialization
     init_traj_path = args.init_traj
@@ -57,7 +82,10 @@ def train(args):
         save_initial_trajectory(init_traj_path, traj_type="radial", num_shots=args.num_shots, nfe=args.nfe)
 
     # 2. Dataset and Dataloaders
+    val_path = args.val_path or args.data_path
     print("Loading datasets...")
+    print(f"  Train path: {args.data_path}")
+    print(f"  Val path  : {val_path}")
     train_loader = get_knee_dataloader(
         data_dir=args.data_path,
         batch_size=args.batch_size,
@@ -68,7 +96,7 @@ def train(args):
     )
 
     val_loader = get_knee_dataloader(
-        data_dir=args.data_path,
+        data_dir=val_path,
         batch_size=1,
         im_size=(args.im_size, args.im_size),
         ncoils=args.ncoils,
@@ -77,31 +105,61 @@ def train(args):
     )
 
     # 3. Model setup
-    model = BjorkMoDL(
-        num_shots=args.num_shots,
-        nfe=args.nfe,
-        decim=args.decim,
-        num_blocks=args.num_blocks,
-        MODLLambda=args.modl_lambda,
-        MODLtol=args.modl_tol,
-        cg_max_iter=args.cg_max_iter,
-        noise_level=args.noise_level,
-        grid_size=args.grid_size,
-        numpoints=args.numpoints,
-        g_max=args.g_max,
-        s_max=args.s_max,
-        init_traj=init_traj_path,
-        device=device,
-        denoiser_filters=args.filters,
-        denoiser_layers=args.layers,
-    ).to(device)
+    if args.model == "node":
+        model = NeuralODEMRI(
+            num_shots=args.num_shots,
+            nfe=args.nfe,
+            decim=args.decim,
+            ode_steps=args.ode_steps,
+            ode_method=args.ode_method,
+            MODLtol=args.modl_tol,
+            noise_level=args.noise_level,
+            grid_size=args.grid_size,
+            numpoints=args.numpoints,
+            g_max=args.g_max,
+            s_max=args.s_max,
+            init_traj=init_traj_path,
+            device=device,
+            denoiser_filters=args.filters,
+            denoiser_layers=args.layers,
+            traj_mode=args.traj_mode,
+            freeze_traj=args.freeze_traj,
+        ).to(device)
+        recon_params = list(model.netG_I.parameters()) + [model.raw_alpha, model.raw_beta]
+    else:
+        model = BjorkMoDL(
+            num_shots=args.num_shots,
+            nfe=args.nfe,
+            decim=args.decim,
+            num_blocks=args.num_blocks,
+            MODLLambda=args.modl_lambda,
+            MODLtol=args.modl_tol,
+            cg_max_iter=args.cg_max_iter,
+            noise_level=args.noise_level,
+            grid_size=args.grid_size,
+            numpoints=args.numpoints,
+            g_max=args.g_max,
+            s_max=args.s_max,
+            init_traj=init_traj_path,
+            device=device,
+            denoiser_filters=args.filters,
+            denoiser_layers=args.layers,
+        ).to(device)
+        if args.freeze_traj:
+            model.netSampling.coeff.requires_grad_(False)
+        recon_params = list(model.netG_I.parameters())
+
+    traj_params = [p for p in model.netSampling.parameters() if p.requires_grad]
 
     # 4. Separate optimizers for trajectory and reconstruction network
-    optimizer_recon = optim.Adam(model.netG_I.parameters(), lr=args.lr_recon)
-    optimizer_traj = optim.Adam([model.netSampling.coeff], lr=args.lr_traj)
-
+    optimizer_recon = optim.Adam(recon_params, lr=args.lr_recon)
     scheduler_recon = optim.lr_scheduler.CosineAnnealingLR(optimizer_recon, T_max=args.epochs, eta_min=1e-6)
-    scheduler_traj = optim.lr_scheduler.CosineAnnealingLR(optimizer_traj, T_max=args.epochs, eta_min=1e-6)
+    if traj_params:
+        optimizer_traj = optim.Adam(traj_params, lr=args.lr_traj)
+        scheduler_traj = optim.lr_scheduler.CosineAnnealingLR(optimizer_traj, T_max=args.epochs, eta_min=1e-6)
+    else:
+        optimizer_traj = None
+        scheduler_traj = None
 
     # Resume checkpoint if specified
     start_epoch = 0
@@ -111,7 +169,8 @@ def train(args):
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt["model_state"])
         optimizer_recon.load_state_dict(ckpt["optim_recon"])
-        optimizer_traj.load_state_dict(ckpt["optim_traj"])
+        if optimizer_traj is not None and ckpt.get("optim_traj") is not None:
+            optimizer_traj.load_state_dict(ckpt["optim_traj"])
         start_epoch = ckpt["epoch"] + 1
         best_psnr = ckpt.get("best_psnr", -float("inf"))
 
@@ -119,7 +178,7 @@ def train(args):
     log_file = os.path.join(args.save_dir, "training_log.csv")
     if not os.path.exists(log_file):
         with open(log_file, "w") as f:
-            f.write("epoch,recon_loss,grad_loss,slew_loss,total_loss,val_psnr,val_nmse,time_sec\n")
+            f.write("epoch,recon_loss,grad_loss,slew_loss,total_loss,val_psnr,val_ssim,val_nmse,time_sec\n")
 
     print("\nStarting training loop...")
     for epoch in range(start_epoch, args.epochs):
@@ -135,7 +194,8 @@ def train(args):
             smap = smap.to(device)
 
             optimizer_recon.zero_grad()
-            optimizer_traj.zero_grad()
+            if optimizer_traj is not None:
+                optimizer_traj.zero_grad()
 
             output = model(Ireal, smap, is_train=True)
             loss_dict = model.compute_loss(
@@ -149,12 +209,15 @@ def train(args):
             total_loss.backward()
 
             # Gradient clipping for stability
-            torch.nn.utils.clip_grad_norm_(model.netG_I.parameters(), max_norm=1.0)
-            if model.netSampling.coeff.grad is not None:
-                torch.nn.utils.clip_grad_norm_([model.netSampling.coeff], max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(recon_params, max_norm=1.0)
+            if traj_params:
+                grad_traj_params = [p for p in traj_params if p.grad is not None]
+                if grad_traj_params:
+                    torch.nn.utils.clip_grad_norm_(grad_traj_params, max_norm=1.0)
 
             optimizer_recon.step()
-            optimizer_traj.step()
+            if optimizer_traj is not None:
+                optimizer_traj.step()
 
             running_recon_loss += loss_dict["recon_loss"].item()
             running_grad_loss += loss_dict["grad_loss"].item()
@@ -163,13 +226,14 @@ def train(args):
 
             if (step + 1) % args.log_interval == 0 or (step + 1) == len(train_loader):
                 print(
-                    f"Epoch [{epoch+1}/{args.epochs}] Step [{step+1}/{len(train_loader)}] "
+                    f"Epoch [{epoch+1}/{args.epochs}] Step [{step+1:2d}/{len(train_loader)}] "
                     f"Loss: {total_loss.item():.4f} (Recon: {loss_dict['recon_loss'].item():.4f}, "
                     f"G: {loss_dict['grad_loss'].item():.2e}, S: {loss_dict['slew_loss'].item():.2e})"
                 )
 
         scheduler_recon.step()
-        scheduler_traj.step()
+        if scheduler_traj is not None:
+            scheduler_traj.step()
 
         num_batches = max(len(train_loader), 1)
         avg_recon = running_recon_loss / num_batches
@@ -181,6 +245,7 @@ def train(args):
         # 6. Validation step
         model.eval()
         val_psnr_list = []
+        val_ssim_list = []
         val_nmse_list = []
         with torch.no_grad():
             for Ireal_val, smap_val in val_loader:
@@ -189,26 +254,28 @@ def train(args):
                 val_out = model(Ireal_val, smap_val, is_train=False)
                 metrics = compute_metrics(val_out["recon"], Ireal_val)
                 val_psnr_list.append(metrics["psnr"])
+                val_ssim_list.append(metrics["ssim"])
                 val_nmse_list.append(metrics["nmse"])
 
         mean_psnr = float(np.mean(val_psnr_list)) if val_psnr_list else 0.0
+        mean_ssim = float(np.mean(val_ssim_list)) if val_ssim_list else 0.0
         mean_nmse = float(np.mean(val_nmse_list)) if val_nmse_list else 0.0
 
         print(
             f"--> Epoch {epoch+1} Complete: Val PSNR: {mean_psnr:.2f} dB, "
-            f"Val NMSE: {mean_nmse:.4f}, Elapsed: {epoch_time:.1f}s"
+            f"Val SSIM: {mean_ssim:.4f}, Val NMSE: {mean_nmse:.4f}, Elapsed: {epoch_time:.1f}s"
         )
 
         # Log metrics
         with open(log_file, "a") as f:
-            f.write(f"{epoch+1},{avg_recon:.6f},{avg_grad:.6e},{avg_slew:.6e},{avg_total:.6f},{mean_psnr:.4f},{mean_nmse:.6f},{epoch_time:.2f}\n")
+            f.write(f"{epoch+1},{avg_recon:.6f},{avg_grad:.6e},{avg_slew:.6e},{avg_total:.6f},{mean_psnr:.4f},{mean_ssim:.4f},{mean_nmse:.6f},{epoch_time:.2f}\n")
 
         # 7. Save checkpoints
         checkpoint = {
             "epoch": epoch,
             "model_state": model.state_dict(),
             "optim_recon": optimizer_recon.state_dict(),
-            "optim_traj": optimizer_traj.state_dict(),
+            "optim_traj": optimizer_traj.state_dict() if optimizer_traj is not None else None,
             "best_psnr": best_psnr,
             "args": vars(args),
         }
@@ -221,8 +288,15 @@ def train(args):
             best_path = os.path.join(args.save_dir, "checkpoint_best.pth")
             torch.save(checkpoint, best_path)
             # Save optimized trajectory
-            opt_traj = model.netSampling.coeff.detach().cpu().numpy()
-            np.save(os.path.join(args.save_dir, "optimized_trajectory_coeff.npy"), opt_traj)
+            if hasattr(model.netSampling, "coeff"):
+                opt_coeff = model.netSampling.coeff.detach().cpu().numpy()
+                np.save(os.path.join(args.save_dir, "optimized_trajectory_coeff.npy"), opt_coeff)
+            elif hasattr(model.netSampling, "grad_knots"):
+                opt_knots = model.netSampling.grad_knots.detach().cpu().numpy()
+                np.save(os.path.join(args.save_dir, "optimized_trajectory_grad_knots.npy"), opt_knots)
+            with torch.no_grad():
+                traj_opt, _, _ = model.netSampling(1)
+                np.save(os.path.join(args.save_dir, "optimized_trajectory.npy"), traj_opt.detach().cpu().numpy())
             print(f"*** New best validation PSNR ({best_psnr:.2f} dB)! Model saved. ***")
 
     print(f"\nTraining completed! Results saved to {args.save_dir}")
@@ -231,7 +305,8 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description="BJORK Trajectory & MoDL Reconstruction Training on Knee Dataset")
     # Data arguments
-    parser.add_argument("--data_path", type=str, default="./knee_data", help="Path to FastMRI Knee directory")
+    parser.add_argument("--data_path", type=str, default="./knee_data", help="Path to FastMRI Knee training directory")
+    parser.add_argument("--val_path", type=str, default=None, help="Path to FastMRI Knee validation directory (defaults to --data_path)")
     parser.add_argument("--save_dir", type=str, default="./checkpoints", help="Output directory for checkpoints")
     parser.add_argument("--init_traj", type=str, default=None, help="Path to initial trajectory .npy file")
     parser.add_argument("--im_size", type=int, default=256, help="Target 2D image height/width")
@@ -246,6 +321,16 @@ def main():
     parser.add_argument("--s_max", type=float, default=15000.0, help="Max slew rate limit in Gauss/cm/s")
     parser.add_argument("--lambda_g", type=float, default=1e-3, help="Gradient penalty weight")
     parser.add_argument("--lambda_s", type=float, default=1e-4, help="Slew rate penalty weight")
+
+    # Model & Neural ODE arguments
+    parser.add_argument("--model", type=str, default="bjork", choices=["bjork", "node"],
+                        help="Model architecture: 'bjork' (unrolled MoDL) or 'node' (Neural ODE)")
+    parser.add_argument("--ode_steps", type=int, default=4, help="Neural ODE integration steps")
+    parser.add_argument("--ode_method", type=str, default="rk4", choices=["euler", "midpoint", "rk4"],
+                        help="Neural ODE solver method")
+    parser.add_argument("--traj_mode", type=str, default="bspline", choices=["bspline", "ode"],
+                        help="Trajectory parameterization for Neural ODE ('bspline' or 'ode')")
+    parser.add_argument("--freeze_traj", action="store_true", help="Keep trajectory fixed during training")
 
     # MoDL & NUFFT arguments
     parser.add_argument("--num_blocks", type=int, default=4, help="Unrolled MoDL iteration blocks")

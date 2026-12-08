@@ -10,7 +10,12 @@ import torch
 
 from dataset import get_knee_dataloader
 from models import BjorkMoDL
+from neural_ode import NeuralODEMRI
 from train import compute_metrics
+
+if hasattr(torch.backends, "cudnn"):
+    torch.backends.cudnn.enabled = False
+    torch.backends.cudnn.benchmark = False
 
 
 def test(args):
@@ -25,6 +30,7 @@ def test(args):
     ckpt = torch.load(args.checkpoint, map_location=device)
     saved_args = ckpt.get("args", {})
 
+    model_type = saved_args.get("model", "bjork")
     im_size = args.im_size if args.im_size is not None else saved_args.get("im_size", 256)
     ncoils = args.ncoils if args.ncoils is not None else saved_args.get("ncoils", 8)
     num_shots = saved_args.get("num_shots", 16)
@@ -32,17 +38,42 @@ def test(args):
     decim = saved_args.get("decim", 4)
     num_blocks = saved_args.get("num_blocks", 4)
 
-    # Instantiate model
-    model = BjorkMoDL(
-        num_shots=num_shots,
-        nfe=nfe,
-        decim=decim,
-        num_blocks=num_blocks,
-        MODLLambda=saved_args.get("modl_lambda", 0.05),
-        MODLtol=saved_args.get("modl_tol", 1e-4),
-        cg_max_iter=saved_args.get("cg_max_iter", 8),
-        device=device,
-    ).to(device)
+    # Instantiate model matching checkpoint architecture
+    if model_type == "node":
+        model = NeuralODEMRI(
+            num_shots=num_shots,
+            nfe=nfe,
+            decim=decim,
+            ode_steps=saved_args.get("ode_steps", 4),
+            ode_method=saved_args.get("ode_method", "rk4"),
+            MODLtol=saved_args.get("modl_tol", 1e-4),
+            grid_size=saved_args.get("grid_size", 2.0),
+            numpoints=saved_args.get("numpoints", 6),
+            g_max=saved_args.get("g_max", 4.0),
+            s_max=saved_args.get("s_max", 15000.0),
+            denoiser_filters=saved_args.get("filters", 64),
+            denoiser_layers=saved_args.get("layers", 5),
+            traj_mode=saved_args.get("traj_mode", "bspline"),
+            freeze_traj=saved_args.get("freeze_traj", False),
+            device=device,
+        ).to(device)
+    else:
+        model = BjorkMoDL(
+            num_shots=num_shots,
+            nfe=nfe,
+            decim=decim,
+            num_blocks=num_blocks,
+            MODLLambda=saved_args.get("modl_lambda", 0.05),
+            MODLtol=saved_args.get("modl_tol", 1e-4),
+            cg_max_iter=saved_args.get("cg_max_iter", 8),
+            grid_size=saved_args.get("grid_size", 2.0),
+            numpoints=saved_args.get("numpoints", 6),
+            g_max=saved_args.get("g_max", 4.0),
+            s_max=saved_args.get("s_max", 15000.0),
+            denoiser_filters=saved_args.get("filters", 64),
+            denoiser_layers=saved_args.get("layers", 5),
+            device=device,
+        ).to(device)
 
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -55,10 +86,10 @@ def test(args):
         is_train=False,
     )
 
-    psnr_list, nmse_list = [], []
+    psnr_list, ssim_list, nmse_list = [], [], []
     os.makedirs(args.out_dir, exist_ok=True)
 
-    print(f"Evaluating {len(test_loader)} test slices...")
+    print(f"Evaluating {model_type.upper()} on {len(test_loader)} test slices...")
     with torch.no_grad():
         for i, (Ireal, smap) in enumerate(test_loader):
             Ireal = Ireal.to(device)
@@ -69,6 +100,7 @@ def test(args):
             metrics = compute_metrics(recon, Ireal)
 
             psnr_list.append(metrics["psnr"])
+            ssim_list.append(metrics["ssim"])
             nmse_list.append(metrics["nmse"])
 
             if args.save_images and i < args.max_save_images:
@@ -78,11 +110,15 @@ def test(args):
                 np.save(os.path.join(args.out_dir, f"target_slice_{i:03d}.npy"), targ_mag)
 
             if (i + 1) % 10 == 0 or (i + 1) == len(test_loader):
-                print(f"Slice [{i+1}/{len(test_loader)}]: PSNR = {metrics['psnr']:.2f} dB, NMSE = {metrics['nmse']:.4f}")
+                print(
+                    f"Slice [{i+1}/{len(test_loader)}]: PSNR = {metrics['psnr']:.2f} dB, "
+                    f"SSIM = {metrics['ssim']:.4f}, NMSE = {metrics['nmse']:.4f}"
+                )
 
     print("\n" + "=" * 50)
-    print("FINAL EVALUATION METRICS:")
+    print(f"FINAL EVALUATION METRICS ({model_type.upper()}):")
     print(f" Mean PSNR: {np.mean(psnr_list):.2f} ± {np.std(psnr_list):.2f} dB")
+    print(f" Mean SSIM: {np.mean(ssim_list):.4f} ± {np.std(ssim_list):.4f}")
     print(f" Mean NMSE: {np.mean(nmse_list):.4f} ± {np.std(nmse_list):.4f}")
     print("=" * 50)
 
