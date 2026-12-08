@@ -13,14 +13,18 @@ Features:
 
 import os
 import sys
+import time
 import tarfile
 import argparse
 import subprocess
 import shutil
 
 
-def download_with_curl(url, output_path):
-    """Downloads archive using curl with resume support (-C -) and a completion marker."""
+TRANSIENT_CURL_EXIT_CODES = {6, 7, 18, 28, 35, 52, 55, 56, 92}
+
+
+def download_with_curl(url, output_path, max_attempts=50):
+    """Downloads archive using curl with resume support (-C -) and automatic retries on network drops."""
     complete_marker = output_path + ".complete"
     if os.path.exists(complete_marker) and os.path.exists(output_path):
         print(f"Archive already completely downloaded: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
@@ -33,18 +37,35 @@ def download_with_curl(url, output_path):
         "-C", "-",
         "--fail",
         "-L",
+        "--connect-timeout", "30",
+        "--speed-limit", "10240",
+        "--speed-time", "60",
         "--retry", "5",
-        "--retry-delay", "3",
+        "--retry-delay", "5",
         "-o", output_path,
         url,
     ]
     print(f"Running: {' '.join(cmd[:5])} ... [URL hidden] -o {output_path}")
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        raise RuntimeError(f"Download failed with exit code {result.returncode}")
-    with open(complete_marker, "w") as f:
-        f.write("complete\n")
-    print(f"Download complete: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
+
+    for attempt in range(1, max_attempts + 1):
+        prev_bytes = os.path.getsize(output_path) if os.path.exists(output_path) else 0
+        result = subprocess.run(cmd)
+        if result.returncode == 0:
+            with open(complete_marker, "w") as f:
+                f.write("complete\n")
+            print(f"Download complete: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
+            return
+
+        curr_bytes = os.path.getsize(output_path) if os.path.exists(output_path) else 0
+        if result.returncode not in TRANSIENT_CURL_EXIT_CODES or attempt == max_attempts:
+            raise RuntimeError(f"Download failed with exit code {result.returncode} after {attempt} attempt(s)")
+
+        wait_sec = 5 if curr_bytes > prev_bytes else min(60, 5 * attempt)
+        print(
+            f"\n[WARN] curl exited with transient code {result.returncode} at {curr_bytes / (1024**3):.2f} GB "
+            f"(attempt {attempt}/{max_attempts}). Resuming in {wait_sec}s..."
+        )
+        time.sleep(wait_sec)
 
 
 def _strip_knee_prefix(name):
