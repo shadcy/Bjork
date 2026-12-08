@@ -6,6 +6,7 @@ set -e
 echo "=== PARAM Cluster BJORK Runner ==="
 echo "Usage: "
 echo "  bash run_param.sh install               -> Auto-download, selective extract, prepare manifests"
+echo "  bash run_param.sh install-all           -> Download & extract complete multicoil knee dataset"
 echo "  bash run_param.sh first-run             -> Submit 1-epoch first run SLURM job"
 echo "  bash run_param.sh verify                -> Run pre-flight verification only"
 echo "  bash run_param.sh demo <h5_file>        -> Run quick forward/backward demo on knee slice"
@@ -18,7 +19,12 @@ DATA_PATH="${2:-}"
 
 case "$MODE" in
     install)
-        bash auto_install_knee.sh
+        shift || true
+        bash auto_install_knee.sh "$@"
+        ;;
+    install-all)
+        shift || true
+        bash auto_install_knee.sh --all "$@"
         ;;
     first-run)
         sbatch slurm/knee_first_run.slurm "${DATA_PATH:-/scratch/$USER/fastmri_knee/multicoil_train}"

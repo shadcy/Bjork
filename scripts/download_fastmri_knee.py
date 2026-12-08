@@ -20,101 +20,179 @@ import shutil
 
 
 def download_with_curl(url, output_path):
-    """Downloads archive using curl with resume support (-C -)."""
+    """Downloads archive using curl with resume support (-C -) and a completion marker."""
+    complete_marker = output_path + ".complete"
+    if os.path.exists(complete_marker) and os.path.exists(output_path):
+        print(f"Archive already completely downloaded: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
+        return
+
     print(f"Downloading full archive to: {output_path}")
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     cmd = [
         "curl",
         "-C", "-",
+        "--fail",
+        "-L",
         "--retry", "5",
         "--retry-delay", "3",
         "-o", output_path,
         url,
     ]
-    print(f"Running: {' '.join(cmd[:4])} ... [URL hidden] --output {output_path}")
+    print(f"Running: {' '.join(cmd[:5])} ... [URL hidden] -o {output_path}")
     result = subprocess.run(cmd)
     if result.returncode != 0:
         raise RuntimeError(f"Download failed with exit code {result.returncode}")
+    with open(complete_marker, "w") as f:
+        f.write("complete\n")
     print(f"Download complete: {output_path} ({os.path.getsize(output_path) / (1024**3):.2f} GB)")
+
+
+def _strip_knee_prefix(name):
+    return name[len("knee_"):] if name.startswith("knee_") else name
+
+
+def _extract_member_atomic(tar, member, dest):
+    """Extracts a tar member via a temporary file so interrupted runs leave no corrupt .h5 files."""
+    if member.size > 0 and os.path.exists(dest) and os.path.getsize(dest) == member.size:
+        return False
+
+    f_in = tar.extractfile(member)
+    if not f_in:
+        return False
+
+    tmp_dest = dest + ".tmp"
+    try:
+        with open(tmp_dest, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        os.replace(tmp_dest, dest)
+    except Exception:
+        if os.path.exists(tmp_dest):
+            os.remove(tmp_dest)
+        raise
+    return True
 
 
 def extract_volumes(archive_path, extract_dir, max_volumes=5):
     """
-    Extracts up to max_volumes .h5 files from the tar.xz archive.
+    Extracts up to max_volumes .h5 files from the tar.xz archive (<= 0 extracts all).
     Uses sequential streaming mode ('r|*') which works on partial/in-progress archives.
+    Returns (volume_count, completed_cleanly).
     """
+    extract_all = max_volumes is None or max_volumes <= 0
     print(f"\nOpening archive: {archive_path}")
     os.makedirs(extract_dir, exist_ok=True)
 
     extracted_count = 0
+    completed_cleanly = False
     try:
         with tarfile.open(archive_path, "r|*") as tar:
             for member in tar:
                 if member.name.endswith(".h5"):
                     fname = os.path.basename(member.name)
                     dest = os.path.join(extract_dir, fname)
-                    print(f"  Extracting [{extracted_count + 1}/{max_volumes if max_volumes > 0 else 'All'}]: {fname} ({member.size / (1024**2):.1f} MB)...")
-                    f_in = tar.extractfile(member)
-                    if f_in:
-                        with open(dest, "wb") as f_out:
-                            shutil.copyfileobj(f_in, f_out)
-                        extracted_count += 1
+                    target_label = "All" if extract_all else str(max_volumes)
+                    wrote = _extract_member_atomic(tar, member, dest)
+                    extracted_count += 1
+                    status = "Extracting" if wrote else "Already exists"
+                    print(f"  {status} [{extracted_count}/{target_label}]: {fname} ({member.size / (1024**2):.1f} MB)...")
 
-                    if max_volumes and max_volumes > 0 and extracted_count >= max_volumes:
+                    if not extract_all and extracted_count >= max_volumes:
                         print(f"Reached target volume count ({max_volumes}). Stopping extraction.")
+                        completed_cleanly = True
                         break
+            else:
+                completed_cleanly = True
     except Exception as e:
         print(f"Note: archive stream reached end or cutoff: {e}")
 
-    print(f"Extraction finished! Extracted {extracted_count} .h5 volumes to: {extract_dir}")
-    return extracted_count
+    print(f"Extraction finished! Processed {extracted_count} .h5 volumes in: {extract_dir}")
+    return extracted_count, completed_cleanly
 
 
 def stream_download_and_extract(url, extract_dir, max_volumes=5):
     """
-    Direct HTTP streaming: pipes curl stdout directly into tarfile without saving the 92GB archive to disk!
-    Terminates curl immediately once max_volumes .h5 files are extracted.
-    Saves hours of download time and 90+ GB of disk space.
+    Direct HTTP streaming: pipes curl stdout directly into tarfile without saving the archive to disk.
+    Terminates curl immediately once max_volumes .h5 files are extracted (<= 0 extracts all).
     """
+    extract_all = max_volumes is None or max_volumes <= 0
+    target_label = "All" if extract_all else str(max_volumes)
     print(f"\n[STREAM MODE] Streaming directly from fastMRI S3 URL...")
-    print(f"Target: Extract {max_volumes} volumes directly to: {extract_dir}")
+    print(f"Target: Extract {target_label} volumes directly to: {extract_dir}")
     os.makedirs(extract_dir, exist_ok=True)
 
     cmd = [
         "curl",
-        "-sSL",
+        "-sS",
+        "--fail",
+        "-L",
         "--retry", "5",
         "--retry-delay", "3",
         url
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     extracted_count = 0
+    stopped_early = False
+    stream_error = None
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|*") as tar:
             for member in tar:
                 if member.name.endswith(".h5"):
                     fname = os.path.basename(member.name)
                     dest = os.path.join(extract_dir, fname)
-                    print(f"  Streaming & extracting [{extracted_count + 1}/{max_volumes}]: {fname} ({member.size / (1024**2):.1f} MB)...")
-                    f_in = tar.extractfile(member)
-                    if f_in:
-                        with open(dest, "wb") as f_out:
-                            shutil.copyfileobj(f_in, f_out)
-                        extracted_count += 1
-                    if max_volumes and max_volumes > 0 and extracted_count >= max_volumes:
+                    wrote = _extract_member_atomic(tar, member, dest)
+                    extracted_count += 1
+                    status = "Streaming & extracting" if wrote else "Already exists"
+                    print(f"  {status} [{extracted_count}/{target_label}]: {fname} ({member.size / (1024**2):.1f} MB)...")
+                    if not extract_all and extracted_count >= max_volumes:
                         print(f"Target count of {max_volumes} reached! Stopping download stream.")
+                        stopped_early = True
                         break
     except Exception as e:
+        stream_error = e
         print(f"Notice: stream completed or closed ({e})")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
+        if proc.stdout:
+            proc.stdout.close()
+        if stopped_early and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        else:
+            proc.wait()
 
-    print(f"Stream extraction complete! Extracted {extracted_count} volumes to {extract_dir}")
+    if not stopped_early and proc.returncode not in (0, None):
+        raise RuntimeError(f"Streaming download failed (curl exit code {proc.returncode}): {stream_error or 'unknown error'}")
+
+    print(f"Stream extraction complete! Processed {extracted_count} volumes in {extract_dir}")
     return extracted_count
+
+
+def resolve_target_url(target, url_file):
+    """Resolves a presigned URL from url_file using exact key matching first, then substring fallback."""
+    if not url_file or not os.path.exists(url_file):
+        return None
+
+    target_clean = _strip_knee_prefix(target)
+    fallback_url = None
+    with open(url_file, "r") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" in line:
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if key == target or _strip_knee_prefix(key) == target_clean:
+                    return val
+            elif target in line or target_clean in line:
+                if "(" in line and ")" in line:
+                    fallback_url = fallback_url or line.split("(")[1].split(")")[0].strip()
+                else:
+                    fallback_url = fallback_url or line
+    return fallback_url
 
 
 def main():
@@ -124,40 +202,34 @@ def main():
     parser.add_argument("--target", type=str, default="multicoil_train_batch_0",
                         help="Target dataset split to download")
     parser.add_argument("--dest-dir", type=str, default=None, help="Directory to store extracted .h5 files")
-    parser.add_argument("--archive-dir", type=str, default=None, help="Directory to save downloaded .tar.xz archive")
+    parser.add_argument("--archive-dir", type=str, default=None, help="Archive directory for downloaded .tar.xz archive")
     parser.add_argument("--max-extract", type=int, default=5,
                         help="Max volumes to extract (default: 5, perfect for first run; set to 0 for all)")
-    parser.add_argument("--full-download", action="store_true", help="Download the full 92GB archive file before extracting")
+    parser.add_argument("--full-download", action="store_true", help="Download the full archive file before extracting (resumable)")
     parser.add_argument("--skip-download", action="store_true", help="Skip download, extract from existing archive only")
+    parser.add_argument("--cleanup-archive", action="store_true", help="Remove downloaded .tar.xz archive after successful full extraction")
     parser.add_argument("--dry-run", action="store_true", help="Validate URL and print planned paths without downloading")
 
     args = parser.parse_args()
+    extract_all = args.max_extract is None or args.max_extract <= 0
 
     # Determine paths
     user = os.environ.get("USER", "user")
     scratch_base = f"/scratch/{user}/fastmri_knee" if os.path.exists(f"/scratch/{user}") else "./data/fastmri_knee"
     archive_dir = args.archive_dir or os.path.join(scratch_base, "archives")
-    dest_dir = args.dest_dir or os.path.join(scratch_base, "multicoil_train" if "train" in args.target else "multicoil_val")
+    if args.dest_dir:
+        dest_dir = args.dest_dir
+    elif "train" in args.target:
+        dest_dir = os.path.join(scratch_base, "multicoil_train" if "multicoil" in args.target else "singlecoil_train")
+    elif "test" in args.target:
+        dest_dir = os.path.join(scratch_base, "multicoil_test" if "multicoil" in args.target else "singlecoil_test")
+    else:
+        dest_dir = os.path.join(scratch_base, "multicoil_val" if "multicoil" in args.target else "singlecoil_val")
 
     # Resolve URL
-    url = args.url
-    if not url and os.path.exists(args.url_file):
-        with open(args.url_file, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                target_clean = args.target.replace("knee_", "")
-                if args.target in line or target_clean in line:
-                    if "=" in line:
-                        url = line.split("=", 1)[1].strip()
-                    elif "(" in line and ")" in line:
-                        url = line.split("(")[1].split(")")[0].strip()
-                    else:
-                        url = line.strip()
-                    break
+    url = args.url or resolve_target_url(args.target, args.url_file)
 
-    if not url:
+    if not url and not args.skip_download:
         if sys.stdin.isatty():
             print("\n" + "=" * 65)
             print(f" Presigned URL Required for Target: {args.target}")
@@ -171,7 +243,7 @@ def main():
                     f.write(f"\n{args.target}={url}\n")
                 print(f"[OK] Saved URL to '{args.url_file}' for future runs.")
 
-    if not url:
+    if not url and not args.skip_download:
         raise ValueError(
             f"No URL found for target '{args.target}'. "
             f"Please supply --url '<URL>' or populate '{args.url_file}'."
@@ -188,31 +260,45 @@ def main():
     if args.dry_run:
         print("[DRY RUN] Configuration validated successfully:")
         print(f"  Target: {args.target}")
-        print(f"  URL resolved: {url[:60]}...[TRUNCATED]")
+        print(f"  URL resolved: {(url[:60] + '...[TRUNCATED]') if url else 'N/A (--skip-download)'}")
         print(f"  Archive path: {archive_path}")
         print(f"  Extract destination: {dest_dir}")
-        print(f"  Max volumes to extract: {args.max_extract}")
+        print(f"  Max volumes to extract: {'All' if extract_all else args.max_extract}")
+        print(f"  Full resumable download: {args.full_download}")
         return
 
-    # Check 1: Do we already have enough .h5 files in destination directory?
+    # Check 1: Do we already have enough .h5 files in destination directory (only applies when max_extract > 0)?
     existing_h5 = [f for f in os.listdir(dest_dir) if f.endswith(".h5")] if os.path.exists(dest_dir) else []
-    if len(existing_h5) >= args.max_extract:
+    if not extract_all and len(existing_h5) >= args.max_extract:
         print(f"\n[OK] Found {len(existing_h5)} .h5 volumes already in {dest_dir}. Skipping download/extraction.")
-    # Check 2: Does an archive file already exist (even partially downloaded > 50MB)?
+    # Check 2: Full resumable download requested (or --skip-download from existing archive)
+    elif args.full_download or args.skip_download:
+        if not args.skip_download:
+            download_with_curl(url, archive_path)
+        elif not os.path.exists(archive_path):
+            raise FileNotFoundError(f"Archive not found for --skip-download: {archive_path}")
+        extracted, completed_cleanly = extract_volumes(archive_path, dest_dir, max_volumes=args.max_extract)
+        if not completed_cleanly:
+            raise RuntimeError(f"Archive extraction did not complete cleanly for {archive_path}")
+        if args.cleanup_archive and os.path.exists(archive_path):
+            os.remove(archive_path)
+            complete_marker = archive_path + ".complete"
+            if os.path.exists(complete_marker):
+                os.remove(complete_marker)
+            print(f"Cleaned up archive to save disk space: {archive_path}")
+    # Check 3: Does a partial archive file already exist (> 50MB) in stream/selective mode?
     elif os.path.exists(archive_path) and os.path.getsize(archive_path) > 50 * 1024 * 1024:
         print(f"\nFound existing archive file: {archive_path} ({os.path.getsize(archive_path) / (1024**2):.1f} MB)")
-        print(f"Attempting selective extraction directly from available bytes...")
-        extracted = extract_volumes(archive_path, dest_dir, max_volumes=args.max_extract)
-        if extracted >= args.max_extract:
+        print("Attempting extraction directly from available bytes...")
+        extracted, completed_cleanly = extract_volumes(archive_path, dest_dir, max_volumes=args.max_extract)
+        if not extract_all and extracted >= args.max_extract:
             print(f"[SUCCESS] Extracted all {args.max_extract} required volumes from existing archive!")
+        elif extract_all and completed_cleanly:
+            print(f"[SUCCESS] Extracted all {extracted} volumes from existing archive!")
         else:
-            print(f"Extracted {extracted}/{args.max_extract} volumes. Streaming remaining from URL...")
-            stream_download_and_extract(url, dest_dir, max_volumes=args.max_extract - extracted)
-    # Check 3: Full download requested?
-    elif args.full_download:
-        if not args.skip_download and not os.path.exists(archive_path):
-            download_with_curl(url, archive_path)
-        extract_volumes(archive_path, dest_dir, max_volumes=args.max_extract)
+            remaining = 0 if extract_all else max(1, args.max_extract - extracted)
+            print(f"Extracted {extracted} volumes. Streaming remaining from URL...")
+            stream_download_and_extract(url, dest_dir, max_volumes=remaining)
     # Check 4: Fast Stream Extraction (Default)
     else:
         stream_download_and_extract(url, dest_dir, max_volumes=args.max_extract)
@@ -221,9 +307,9 @@ def main():
     print(" FastMRI Knee Data Ready for Experiments ")
     print("=" * 65)
     print(f" Data Directory: {dest_dir}")
-    print(f" To launch the first experiment run:")
+    print(" To launch the first experiment run:")
     print(f"   python scripts/prepare_fastmri_knee.py --data-dir {dest_dir}")
-    print(f"   python scripts/run_first_experiment.py --config configs/knee_first_run.yaml")
+    print("   python scripts/run_first_experiment.py --config configs/knee_first_run.yaml")
     print("=" * 65)
 
 

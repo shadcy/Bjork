@@ -35,8 +35,9 @@ echo "Using Python: $PYTHON_BIN"
 # 2. Parse arguments
 TARGET="multicoil_train_batch_0"
 VOLUMES="5"
-URL_ARG=""
 EXTRA_ARGS=()
+POSITIONAL_1=""
+POSITIONAL_2=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -49,8 +50,20 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --url)
-            URL_ARG="--url $2"
+            EXTRA_ARGS+=("--url" "$2")
             shift 2
+            ;;
+        --url-file|--dest-dir|--archive-dir)
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --all|--full-dataset)
+            EXTRA_ARGS+=("--all")
+            shift
+            ;;
+        --include-test|--full-download|--keep-archives|--skip-pip|--skip-download|--dry-run)
+            EXTRA_ARGS+=("$1")
+            shift
             ;;
         --submit|--submit-slurm)
             EXTRA_ARGS+=("--submit-slurm")
@@ -60,15 +73,15 @@ while [[ $# -gt 0 ]]; do
             EXTRA_ARGS+=("--run-local")
             shift
             ;;
-        --dry-run)
-            EXTRA_ARGS+=("--dry-run")
-            shift
-            ;;
         *)
-            # Support positional: $1 = TARGET, $2 = VOLUMES
+            # Support positional: $1 = TARGET (or 'all'), $2 = VOLUMES
             if [[ "$1" != -* ]]; then
                 if [ -z "$POSITIONAL_1" ]; then
-                    TARGET="$1"
+                    if [ "$1" = "all" ]; then
+                        EXTRA_ARGS+=("--all")
+                    else
+                        TARGET="$1"
+                    fi
                     POSITIONAL_1=true
                 elif [ -z "$POSITIONAL_2" ]; then
                     VOLUMES="$1"
@@ -87,7 +100,6 @@ echo "Volumes to extract : $VOLUMES"
 "$PYTHON_BIN" scripts/auto_install_knee.py \
     --target "$TARGET" \
     --max-extract "$VOLUMES" \
-    $URL_ARG \
     "${EXTRA_ARGS[@]}"
 
 echo ""
