@@ -10,6 +10,7 @@
 #SBATCH --error=logs/bjork_full_run_%j.err
 
 set -e
+export PYTHONUNBUFFERED=1
 
 if [ -n "$SLURM_SUBMIT_DIR" ]; then
     cd "$SLURM_SUBMIT_DIR"

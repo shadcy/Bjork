@@ -10,6 +10,7 @@
 #SBATCH --error=logs/compare_bjork_vs_node_%j.err
 
 set -e
+export PYTHONUNBUFFERED=1
 
 if [ -n "$SLURM_SUBMIT_DIR" ]; then
     cd "$SLURM_SUBMIT_DIR"

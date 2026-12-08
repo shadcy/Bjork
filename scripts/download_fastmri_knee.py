@@ -256,6 +256,7 @@ def main():
 
     archive_filename = f"{args.target if args.target.startswith('knee_') else 'knee_' + args.target}.tar.xz"
     archive_path = os.path.join(archive_dir, archive_filename)
+    target_done_marker = os.path.join(dest_dir, f".{args.target}.done")
 
     if args.dry_run:
         print("[DRY RUN] Configuration validated successfully:")
@@ -267,9 +268,12 @@ def main():
         print(f"  Full resumable download: {args.full_download}")
         return
 
-    # Check 1: Do we already have enough .h5 files in destination directory (only applies when max_extract > 0)?
+    # Check 0: Did we already completely extract this exact target split?
     existing_h5 = [f for f in os.listdir(dest_dir) if f.endswith(".h5")] if os.path.exists(dest_dir) else []
-    if not extract_all and len(existing_h5) >= args.max_extract:
+    if extract_all and os.path.exists(target_done_marker) and len(existing_h5) > 0:
+        print(f"\n[OK] Target '{args.target}' already completely extracted ({len(existing_h5)} .h5 files in {dest_dir}). Skipping.")
+    # Check 1: Do we already have enough .h5 files in destination directory (only applies when max_extract > 0)?
+    elif not extract_all and len(existing_h5) >= args.max_extract:
         print(f"\n[OK] Found {len(existing_h5)} .h5 volumes already in {dest_dir}. Skipping download/extraction.")
     # Check 2: Full resumable download requested (or --skip-download from existing archive)
     elif args.full_download or args.skip_download:
@@ -280,6 +284,9 @@ def main():
         extracted, completed_cleanly = extract_volumes(archive_path, dest_dir, max_volumes=args.max_extract)
         if not completed_cleanly:
             raise RuntimeError(f"Archive extraction did not complete cleanly for {archive_path}")
+        if extract_all:
+            with open(target_done_marker, "w") as f:
+                f.write(f"extracted={extracted}\n")
         if args.cleanup_archive and os.path.exists(archive_path):
             os.remove(archive_path)
             complete_marker = archive_path + ".complete"
