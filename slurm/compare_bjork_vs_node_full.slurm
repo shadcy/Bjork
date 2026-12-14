@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
 #SBATCH --partition=gpu
-#SBATCH --time=06:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=logs/compare_bjork_vs_node_%j.out
 #SBATCH --error=logs/compare_bjork_vs_node_%j.err
 
